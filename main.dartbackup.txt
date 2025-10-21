@@ -1,0 +1,222 @@
+// 기존에 사용하던 녹음 앱 코드(/lib/main.dart)
+
+import 'package:flutter/material.dart';
+import 'package:record/record.dart';
+import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:path_provider/path_provider.dart';
+import 'dart:io';
+import 'dart:developer' as developer;
+import 'package:file_saver/file_saver.dart';
+import 'package:just_audio/just_audio.dart';
+
+void main() {
+  runApp(const MyApp());
+}
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: '음성 녹음 앱',
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue),
+        useMaterial3: true,
+      ),
+      home: const RecordingPage(),
+    );
+  }
+}
+
+class RecordingPage extends StatefulWidget {
+  const RecordingPage({super.key});
+
+  @override
+  State<RecordingPage> createState() => _RecordingPageState();
+}
+
+class _RecordingPageState extends State<RecordingPage> {
+  final _audioRecorder = AudioRecorder();
+  final _audioPlayer = AudioPlayer();
+  bool _isRecording = false;
+  String? _recordingPath;
+  String? _finalWavPath;
+
+  @override
+  void initState() {
+    super.initState();
+    _requestPermissions();
+  }
+
+  Future<void> _requestPermissions() async {
+    // 마이크 권한 요청.
+    await Permission.microphone.request();
+
+    // 안드로이드 공용 폴더에 저장하기 위해 저장소 권한 필요
+    if (Platform.isAndroid) {
+      await Permission.storage.request();
+    }
+  }
+
+  Future<void> _startRecording() async {
+    try {
+      if (await _audioRecorder.hasPermission()) {
+        final directory = await getTemporaryDirectory();
+        // 녹음 원본은 임시 폴더에 저장합니다.
+        _recordingPath = '${directory.path}/temp_recording.m4a';
+
+        // --- (핵심 1) 처음부터 16000Hz, 모노로 녹음하도록 설정 ---
+        const config = RecordConfig(
+          encoder: AudioEncoder.aacLc, // AAC는 대부분의 기기에서 안정적입니다.
+          sampleRate: 16000, // 목표 샘플레이트
+          numChannels: 1, // 목표 채널 (모노)
+        );
+
+        await _audioRecorder.start(config, path: _recordingPath!);
+
+        setState(() {
+          _isRecording = true;
+          _finalWavPath = null; // 새 녹음을 시작하면 이전 경로 숨기기
+        });
+        developer.log('녹음 시작: 16000Hz, 모노');
+      }
+    } catch (e) {
+      developer.log('녹음 시작 오류: $e');
+    }
+  }
+
+  Future<void> _stopRecording() async {
+    try {
+      final path = await _audioRecorder.stop();
+      setState(() {
+        _isRecording = false;
+      });
+
+      if (path != null) {
+        // 녹음이 중지되면 변환 및 영구 저장 함수를 호출합니다.
+        await _convertAndSavePermanently(path);
+      }
+    } catch (e) {
+      developer.log('녹음 중지 오류: $e');
+    }
+  }
+
+  // --- (핵심 수정) _convertAndSavePermanently 함수 ---
+  Future<void> _convertAndSavePermanently(String inputPath) async {
+    // 임시 폴더에 최종 wav 파일을 생성하는 것까지는 동일합니다.
+    final tempDir = await getTemporaryDirectory();
+    final timestamp = DateTime.now().millisecondsSinceEpoch;
+    final tempWavPath = '${tempDir.path}/temp_converted_$timestamp.wav';
+    final finalFileName = 'recording_$timestamp';
+
+    try {
+      // 1. FFmpeg으로 '임시 폴더'에 WAV 파일 생성
+      final command = '-y -i "$inputPath" -acodec pcm_s16le "$tempWavPath"';
+      developer.log("FFmpeg 명령어 실행: $command");
+
+      final session = await FFmpegKit.execute(command);
+      final returnCode = await session.getReturnCode();
+
+      if (returnCode != null && returnCode.getValue() == 0) {
+        developer.log('WAV 변환 성공. 이제 공용 폴더 저장을 위해 대화상자를 엽니다.');
+
+        // 2. (핵심) saveFile 대신 saveAs를 사용해 '파일 저장 대화상자' 호출
+        String? savedPath = await FileSaver.instance.saveAs(
+          name: finalFileName,
+          filePath: tempWavPath,
+          fileExtension: 'wav', // 파일 확장자
+          mimeType: MimeType.other, // 파일 종류
+          customMimeType: 'audio/wav', // customMimeType으로 정확한 타입 지정
+        );
+
+        developer.log('사용자가 선택한 경로에 저장 완료: $savedPath');
+        setState(() {
+          // saveAs는 사용자가 취소할 수도 있으므로 경로가 null이 아닐 때만 업데이트
+          if (savedPath != null) {
+            _finalWavPath = savedPath;
+          }
+        });
+
+        // 모든 임시 파일 삭제
+        final originalFile = File(inputPath);
+        if (await originalFile.exists()) await originalFile.delete();
+        final tempWavFile = File(tempWavPath);
+        if (await tempWavFile.exists()) await tempWavFile.delete();
+      } else {
+        developer.log('오디오 변환 실패. FFmpeg 로그를 확인하세요.');
+        final logs = await session.getAllLogsAsString();
+        developer.log(logs ?? "로그 없음");
+      }
+    } catch (e) {
+      developer.log('오디오 변환/저장 오류: $e');
+    }
+  }
+
+  // --- 오디오 재생 함수 ---
+  Future<void> _playRecording() async {
+    if (_finalWavPath != null && await File(_finalWavPath!).exists()) {
+      try {
+        await _audioPlayer.setFilePath(_finalWavPath!);
+        _audioPlayer.play();
+        developer.log('재생 시작: $_finalWavPath');
+      } catch (e) {
+        developer.log('재생 오류: $e');
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _audioRecorder.dispose();
+    _audioPlayer.dispose(); // 오디어 재생 플레이어 인스턴스 dispose
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('음성 녹음'),
+        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
+      ),
+      body: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Text(
+              _isRecording ? '녹음 중...' : '녹음 대기 중',
+              style: Theme.of(context).textTheme.headlineMedium,
+            ),
+            const SizedBox(height: 20),
+            if (_finalWavPath != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20.0),
+                child: Column(
+                  children: [
+                    Text(
+                      '파일이 영구적으로 저장되었습니다:\n$_finalWavPath',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                    const SizedBox(height: 20),
+                    ElevatedButton.icon(
+                      onPressed: _playRecording,
+                      icon: const Icon(Icons.play_arrow),
+                      label: const Text('녹음 듣기'),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: _isRecording ? _stopRecording : _startRecording,
+        tooltip: _isRecording ? '녹음 중지' : '녹음 시작',
+        child: Icon(_isRecording ? Icons.stop : Icons.mic),
+      ),
+    );
+  }
+}
